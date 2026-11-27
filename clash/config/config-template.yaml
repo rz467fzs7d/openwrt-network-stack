@@ -110,7 +110,10 @@ dns:
     - https://dns.alidns.com/dns-query
     - https://doh.pub/dns-query
 
+  # DNS 例外：为需要真实地址的域名返回真实 IP，与嗅探例外独立。
   fake-ip-filter:
+    # Plex 缩略图服务拒绝 Fake-IP 地址。
+    - "geosite:plex"
     - "geosite:private"
     - "geosite:cn"
     - "geosite:apple"
@@ -154,6 +157,7 @@ sniffer:
   force-domain:
     - "geosite:google"
 
+  # 嗅探例外：匹配的域名不再嗅探，不改变 DNS 返回值。
   skip-domain:
     - "geosite:private"
     - "geosite:cn"
