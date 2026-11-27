@@ -164,7 +164,7 @@ sniffer:
     - "geosite:apple"
     - "geosite:microsoft@cn"
     - "geosite:category-ntp"
-    - "+.push.apple.com"
+    # - "+.push.apple.com"  # 已由 geosite:apple 覆盖
     - "+.mi.com"
     - "+.xiaomi.com"
     - "dlg.io.mi.com"
