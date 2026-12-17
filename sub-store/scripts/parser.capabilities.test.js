@@ -8,6 +8,7 @@ function setup(args = {}, fail = false) {
   const calls = [], cache = new Map();
   const c = { $arguments: { f: '{region}', ...args },
     ProxyUtils: { produce: p => p.map(x => ({ ...x })) },
+    require,
     scriptResourceCache: { get: k => cache.get(k), set: (k, v) => cache.set(k, v) },
     $substore: { info() {}, error() {}, wait: async () => {}, http: {
       get: async o => { calls.push(o); if (fail) throw Error('timeout'); return { status: 204, body: '' }; },

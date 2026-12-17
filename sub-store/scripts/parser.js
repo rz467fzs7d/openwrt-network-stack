@@ -79,7 +79,7 @@
  *
  * 调试参数
  * - debug / d      调试日志 默认: true
- * - debug_node     只打印名称含此关键字的节点的原始/internal 数据
+ * - debug_node     只打印名称含此关键字的节点的原始/internal 字段名
  *
  * 过滤参数
  * - 探测失败的节点会被标记 _failed=true（不在此移除，交由下游环节处理）
@@ -266,14 +266,37 @@ function isPublicEntranceAddress(address, net) {
     return false;
 }
 
+const GOOGLE_IN_FLIGHT = Symbol.for('openwrt-network-stack.parser.google-check.v5');
+const GOOGLE_CN_GRACE_MS = 30 * 60 * 1000;
+
+function isKnownGoogleResult(result) {
+    return ['cn', 'available', 'unavailable'].includes(result?.status);
+}
+
 function googleServiceFresh(saved, service, now, ttl) {
     const result = saved?.[service];
     const checkedAt = saved?.[`${service}CheckedAt`] ?? saved?.checkedAt;
     if (!result || result.status === 'skipped' || !Number.isFinite(checkedAt)) return false;
-    const known = ['cn', 'available', 'unavailable'].includes(result.status);
+    const known = isKnownGoogleResult(result);
     const lifetime = result.reason === 'meta_failed' ? Math.min(ttl, 60000)
         : known ? ttl : Math.min(ttl, 600000);
     return now >= checkedAt && now - checkedAt < lifetime;
+}
+
+function hasGoogleCnMark(check) {
+    const status = check?.[check.source || 'youtube']?.status;
+    return status === 'cn' || (status === 'unknown' && check.retainedCn === true);
+}
+
+function googleFlightRegistry(cache) {
+    if (cache) {
+        try {
+            // Script operators are evaluated separately, but receive the same runtime cache object.
+            if (!cache[GOOGLE_IN_FLIGHT]) Object.defineProperty(cache, GOOGLE_IN_FLIGHT, { value: new Map() });
+            return cache[GOOGLE_IN_FLIGHT];
+        } catch (_) {}
+    }
+    return new Map();
 }
 
 // ============================================================
@@ -315,10 +338,11 @@ async function operator(proxies = [], targetPlatform, context) {
         ?? '';
     const cacheEnabled = toBoolean($arguments.cache, true);
     const cache = typeof scriptResourceCache !== 'undefined' ? scriptResourceCache : null;
+    let createHash;
+    try { createHash = require('crypto').createHash; } catch (_) {}
     const probeCacheIds = new WeakMap();
     let probeMmdb;
     const connectionIds = new WeakMap();
-    const googleRequests = new Map();
     const fallbackCacheEnabled = cacheEnabled && toBoolean($arguments.cache_fallback, true);
     const includeUnsupportedProxy = toBoolean($arguments.include_unsupported, false);
     let checkOptions = $arguments.options ?? {};
@@ -416,7 +440,7 @@ async function operator(proxies = [], targetPlatform, context) {
         let name = applyCompiledFormat(proxy, compiledFormat, connector);
         if (!automaticDetectionNames) return name;
         const check = proxy._googleCheck;
-        if (checks.has('exit') && check?.[check?.source]?.status === 'cn') name += '*';
+        if (checks.has('exit') && hasGoogleCnMark(check)) name += '*';
         const capabilities = proxy._capabilityCheck || {};
         const tags = [];
         if (capabilityUdp && capabilities.udp?.status === 'ok') tags.push('UDP');
@@ -439,8 +463,8 @@ async function operator(proxies = [], targetPlatform, context) {
                 'include-unsupported-proxy': includeUnsupportedProxy,
             })?.[0];
             if (debugNodeKeyword && String(proxy.name || '').toLowerCase().includes(debugNodeKeyword)) {
-                $.info(`[PARSER][DEBUG_NODE][raw] ${JSON.stringify(proxy)}`);
-                $.info(`[PARSER][DEBUG_NODE][internal] ${JSON.stringify(node)}`);
+                $.info(`[PARSER][DEBUG_NODE][raw] ${JSON.stringify(Object.keys(proxy).sort())}`);
+                $.info(`[PARSER][DEBUG_NODE][internal] ${JSON.stringify(Object.keys(node || {}).sort())}`);
             }
             if (node) {
                 // 保留原始 proxy 的 _ 开头字段
@@ -509,48 +533,48 @@ async function operator(proxies = [], targetPlatform, context) {
     if (cnScope) {
         const selected = internalProxies.filter(proxy => cnScope.test(proxy.name || '') && !cnExclude?.test(proxy.name || ''));
         const pending = [];
+        const owned = new Map();
+        const flights = googleFlightRegistry(cacheEnabled ? cache : null);
+        const settings = JSON.stringify([exitSource, meta_api, meta_auth, cnTimeout, meta_start_delay]);
         let cacheHits = 0;
-        const requests = new Set();
         const now = Date.now();
         for (const proxy of selected) {
-            const saved = cacheEnabled && cache ? cache.get(googleCacheKey(proxy)) : null;
-            const fresh = googleServiceFresh(saved, exitSource, now, cnCacheTtl);
-            const result = {
-                source: exitSource,
-                [exitSource]: saved?.[exitSource] || { status: 'unknown', region: '', reason: 'not_checked' },
-                [`${exitSource}CheckedAt`]: saved?.[`${exitSource}CheckedAt`] ?? saved?.checkedAt,
-                checkedAt: saved?.checkedAt,
-                cached: fresh,
-            };
-            proxies[proxy._proxies_index]._googleCheck = result;
-            if (fresh) {
+            const identity = connectionId(proxy);
+            const key = cacheEnabled && cache ? privateCacheKey(`parser:google-check:v5:${exitSource}`, identity) : null;
+            const saved = readGoogleCache(key);
+            if (googleServiceFresh(saved, exitSource, now, cnCacheTtl)) {
                 cacheHits++;
-                logGoogleResult(proxy, result, true);
-            } else {
-                pending.push(proxy);
-                requests.add(connectionId(proxy));
+                applyGoogleCheck(proxy, saved, true);
+                continue;
             }
+
+            const flightId = JSON.stringify([settings, key ?? identity]);
+            let flight = flights.get(flightId);
+            if (!flight) {
+                let resolve;
+                const promise = new Promise(done => { resolve = done; });
+                flight = { promise, resolve, flightId, key, saved };
+                flights.set(flightId, flight);
+                owned.set(proxy, flight);
+            }
+            pending.push([proxy, flight.promise]);
         }
-        $.info(`[PARSER][GOOGLE] source=${exitSource} selected=${selected.length}/${internalProxies.length} cached=${cacheHits} pending=${pending.length} requests=${requests.size}`);
-        if (pending.length) {
+        $.info(`[PARSER][GOOGLE] source=${exitSource} selected=${selected.length}/${internalProxies.length} cached=${cacheHits} pending=${pending.length} requests=${owned.size}`);
+        if (owned.size) {
             try {
-                await probeAll(pending, proxies, null, proxyWorker, cnTimeout, cnConcurrency);
-            } catch (error) {
-                $.error(`[PARSER][GOOGLE] META check failed: ${error.message || error}`);
-                for (const proxy of pending) {
-                    const p = proxies[proxy._proxies_index];
-                    const result = p._googleCheck;
-                    result[exitSource] = { status: 'unknown', region: '', reason: 'meta_failed' };
-                    result[`${exitSource}CheckedAt`] = Date.now();
-                    result.checkedAt = Date.now();
-                    saveGoogleCheck(proxy, result);
-                    logGoogleResult(proxy, result, false);
+                await probeAll([...owned.keys()], proxies, null, async (proxy, _proxies, port) => {
+                    finishGoogleCheck(owned.get(proxy), await fetchGoogleCheck(port));
+                }, cnTimeout, cnConcurrency);
+            } catch (_) {
+                $.error('[PARSER][GOOGLE] META check failed');
+            } finally {
+                for (const flight of owned.values()) {
+                    if (!flight.done) finishGoogleCheck(flight, { status: 'unknown', region: '', reason: 'meta_failed' });
+                    flights.delete(flight.flightId);
                 }
             }
         }
-        async function proxyWorker(proxy, proxies, port) {
-            await checkGoogleNode(proxy, proxies, port);
-        }
+        await Promise.all(pending.map(async ([proxy, result]) => applyGoogleCheck(proxy, await result, false)));
     }
 
     if (entranceScope) {
@@ -614,9 +638,10 @@ async function operator(proxies = [], targetPlatform, context) {
             const flags = needed.get(proxy);
             const youtubeAds = flags.youtube_ads ? { youtubeAdsVideoId, youtubeAdsTimeout, regions: [...youtubeAdsRegions].sort() } : {};
             const settings = JSON.stringify({ ...flags, ...youtubeAds, capabilitySamples, capabilityNtp, capabilityUrl, capabilityStatus, udpTimeout, httpTimeout, gptTimeout, gptClient, ipv6Timeout, speedTimeout, speedBytes });
-            const key = `parser:capability:v1:${settings}:${getProbeCacheId(proxy)}`;
+            const id = cacheEnabled && cache ? getProbeCacheId(proxy) : null;
+            const key = id && privateCacheKey('parser:capability:v2', JSON.stringify([settings, id]));
             keys.set(proxy, key);
-            const saved = cacheEnabled && cache ? cache.get(key) : null;
+            const saved = key ? cache.get(key) : null;
             const age = Date.now() - (saved?.checkedAt ?? 0);
             const ttl = saved?.incomplete ? Math.min(capabilityTtl, 600000) : capabilityTtl;
             if (saved && age >= 0 && age < ttl) {
@@ -640,7 +665,7 @@ async function operator(proxies = [], targetPlatform, context) {
                         if (needed.get(proxy).speed) result.speed = { status: 'unknown', reason: 'meta_failed' };
                         if (needed.get(proxy).youtube_ads) result.youtube_ads = { status: 'unknown', reason: 'meta_failed' };
                         proxies[proxy._proxies_index]._capabilityCheck = result;
-                        if (cacheEnabled && cache) cache.set(keys.get(proxy), result);
+                        if (keys.get(proxy)) cache.set(keys.get(proxy), result);
                     }
                 }
             }
@@ -722,7 +747,7 @@ async function operator(proxies = [], targetPlatform, context) {
             }
             result.checkedAt = Date.now();
             all[proxy._proxies_index]._capabilityCheck = result;
-            if (cacheEnabled && cache) cache.set(keys.get(proxy), result);
+            if (keys.get(proxy)) cache.set(keys.get(proxy), result);
             $.info(`[PARSER][CAPABILITY][${proxy.name}] udp=${result.udp?.status || 'off'} http=${result.http?.status || 'off'} gpt=${result.gpt?.status || 'off'} failures=${result.http?.failures ?? '-'} cached=false`);
         }
     }
@@ -911,9 +936,8 @@ async function operator(proxies = [], targetPlatform, context) {
         return { ports, pid };
     }
 
-    function googleCacheKey(proxy) {
-        const version = exitSource === 'youtube' ? 4 : 3;
-        return `parser:google-check:v${version}:${exitSource}:${getProbeCacheId(proxy)}`;
+    function privateCacheKey(prefix, identity) {
+        return createHash ? `${prefix}:${createHash('sha256').update(identity).digest('hex')}` : null;
     }
 
     function connectionId(proxy) {
@@ -930,46 +954,54 @@ async function operator(proxies = [], targetPlatform, context) {
         return id;
     }
 
-    function saveGoogleCheck(proxy, result) {
-        if (!cacheEnabled || !cache) return;
-        cache.set(googleCacheKey(proxy), result);
+    function finishGoogleCheck(flight, check) {
+        const checkedAt = Date.now();
+        const lastKnown = isKnownGoogleResult(check) ? { status: check.status, checkedAt }
+            : readGoogleCache(flight.key)?.lastKnown ?? flight.saved?.lastKnown;
+        const result = { source: exitSource, [exitSource]: check, [`${exitSource}CheckedAt`]: checkedAt, checkedAt, lastKnown };
+        try {
+            if (flight.key) cache.set(flight.key, result);
+        } catch (_) {
+            $.error('[PARSER][GOOGLE] Cache write failed');
+        } finally {
+            flight.done = true;
+            flight.resolve(result);
+        }
     }
 
-    function logGoogleResult(proxy, result, cached) {
-        const check = result[exitSource];
-        $.info(`[PARSER][GOOGLE][${proxy.name}] source=${exitSource} status=${check.status} region=${check.region || '-'} reason=${check.reason} cached=${cached} checkedAt=${result.checkedAt}`);
+    function readGoogleCache(key) {
+        try { return key ? cache.get(key) : null; } catch (_) { return null; }
     }
 
-    async function checkGoogleNode(proxy, proxies, port) {
-        async function request(url, parse) {
-            const key = `${url}:${connectionId(proxy)}`;
-            if (!googleRequests.has(key)) googleRequests.set(key, fetchResult(url, parse));
-            return { ...await googleRequests.get(key) };
-        }
-        async function fetchResult(url, parse) {
-            try {
-                if (!Number.isInteger(Number(port)) || Number(port) < 1 || Number(port) > 65535) throw new Error('invalid_meta_port');
-                const headers = { 'User-Agent': GOOGLE_CHECK_UA, 'accept-language': 'en-US,en;q=0.9' };
-                const res = await httpRequest({ method: 'get', url, headers,
-                    proxy: `http://${meta_host}:${port}`, timeout: cnTimeout, retries: 0 });
-                const status = Number(res.status ?? res.statusCode);
-                if (parse === parseYoutubePremium) {
-                    return parse(typeof res.body === 'string' ? res.body : '', status, res.headers?.location ?? res.headers?.Location);
-                }
-                if (status !== 200) return { status: 'unknown', region: '', reason: `http_${status}` };
-                return parse(typeof res.body === 'string' ? res.body : '');
-            } catch (error) {
-                return { status: 'unknown', region: '', reason: error.message || 'request_failed' };
-            }
-        }
-        const result = { ...proxies[proxy._proxies_index]._googleCheck, cached: false };
+    function applyGoogleCheck(proxy, saved, cached) {
+        const check = { ...saved[exitSource] };
+        const { lastKnown } = saved;
+        const age = Date.now() - lastKnown?.checkedAt;
+        const retainedCn = check.status === 'unknown' && lastKnown?.status === 'cn' &&
+            age >= 0 && age < cnCacheTtl + GOOGLE_CN_GRACE_MS;
+        proxies[proxy._proxies_index]._googleCheck = { ...saved, [exitSource]: check, lastKnown: lastKnown && { ...lastKnown }, retainedCn, cached };
+        $.info(`[PARSER][GOOGLE][${proxy.name}] source=${exitSource} status=${check.status} region=${check.region || '-'} reason=${check.reason} cached=${cached} checkedAt=${saved.checkedAt} retainedCn=${retainedCn}`);
+    }
+
+    async function fetchGoogleCheck(port) {
         const url = exitSource === 'youtube' ? 'https://www.youtube.com/premium?hl=en' : 'https://policies.google.com/terms?hl=en-US';
-        result[exitSource] = await request(url, exitSource === 'youtube' ? parseYoutubePremium : parseGoogleTerms);
-        result[`${exitSource}CheckedAt`] = Date.now();
-        result.checkedAt = Date.now();
-        proxies[proxy._proxies_index]._googleCheck = result;
-        saveGoogleCheck(proxy, result);
-        logGoogleResult(proxy, result, false);
+        const parse = exitSource === 'youtube' ? parseYoutubePremium : parseGoogleTerms;
+        if (!Number.isInteger(Number(port)) || Number(port) < 1 || Number(port) > 65535) {
+            return { status: 'unknown', region: '', reason: 'invalid_meta_port' };
+        }
+        try {
+            const headers = { 'User-Agent': GOOGLE_CHECK_UA, 'accept-language': 'en-US,en;q=0.9' };
+            const res = await httpRequest({ method: 'get', url, headers,
+                proxy: `http://${meta_host}:${port}`, timeout: cnTimeout, retries: 0 });
+            const status = Number(res.status ?? res.statusCode);
+            if (parse === parseYoutubePremium) {
+                return parse(typeof res.body === 'string' ? res.body : '', status, res.headers?.location ?? res.headers?.Location);
+            }
+            if (status !== 200) return { status: 'unknown', region: '', reason: `http_${status}` };
+            return parse(typeof res.body === 'string' ? res.body : '');
+        } catch (_) {
+            return { status: 'unknown', region: '', reason: 'request_failed' };
+        }
     }
 
     // ============================================================
@@ -1066,7 +1098,7 @@ async function operator(proxies = [], targetPlatform, context) {
     }
 
     function splitCachedProbeResults(internalProxies, proxies) {
-        if (!cacheEnabled || !cache) {
+        if (!cacheEnabled || !cache || !createHash) {
             return { pending: internalProxies, success: 0, directSuccess: 0, fallbackSuccess: 0 };
         }
 
@@ -1101,13 +1133,13 @@ async function operator(proxies = [], targetPlatform, context) {
             Object.entries(proxy).filter(([key]) => !/^(collectionName|subName|id|_.*)$/i.test(key))
         );
         const lookupKey = probeLookup === 'mmdb' ? `mmdb:${$arguments.mmdb_country_path || ''}:${$arguments.mmdb_asn_path || ''}:` : '';
-        const id = `parser:http-meta:geo:${lookupKey}${probe_api}:${JSON.stringify(stableProxy)}`;
+        const id = privateCacheKey('parser:http-meta:geo:v2', JSON.stringify([lookupKey, probe_api, stableProxy]));
         probeCacheIds.set(proxy, id);
         return id;
     }
 
     function setProbeCache(id, api) {
-        if (!cacheEnabled || !cache || !api) return;
+        if (!cacheEnabled || !cache || !id || !api) return;
         cache.set(id, { api });
     }
 
@@ -1117,11 +1149,11 @@ async function operator(proxies = [], targetPlatform, context) {
             name: proxy.name || '',
             type: proxy.type || '',
         };
-        return `parser:http-meta:geo:fallback:${probe_api}:${JSON.stringify(identity)}`;
+        return privateCacheKey('parser:http-meta:geo:fallback:v2', JSON.stringify([probe_api, identity]));
     }
 
     function getFallbackProbeCache(proxy) {
-        if (!fallbackCacheEnabled || !cache) return null;
+        if (!fallbackCacheEnabled || !cache || !createHash) return null;
         const cached = cache.get(getFallbackCacheId(proxy), 0, true);
         if (!cached?.api) return null;
         return {
@@ -1134,7 +1166,7 @@ async function operator(proxies = [], targetPlatform, context) {
     }
 
     function setFallbackProbeCache(proxy, api) {
-        if (!fallbackCacheEnabled || !cache || !api || !needsFallbackProbeCache(proxy)) return;
+        if (!fallbackCacheEnabled || !cache || !createHash || !api || !needsFallbackProbeCache(proxy)) return;
         cache.set(getFallbackCacheId(proxy), {
             api,
             fingerprint: getProbeFingerprint(proxy),
@@ -1346,7 +1378,7 @@ function resolvePlaceholder(proxy, placeholder, conn) {
     }
     if (placeholder === 'exit_is_cn' || placeholder === 'region*') {
         const check = proxy._googleCheck;
-        const marker = (check?.[check?.source || 'youtube']?.status === 'cn') ? '*' : '';
+        const marker = hasGoogleCnMark(check) ? '*' : '';
         return placeholder === 'region*' ? `${proxy.region_code || ''}${marker}` : marker;
     }
 

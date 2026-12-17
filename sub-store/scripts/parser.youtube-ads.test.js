@@ -14,6 +14,7 @@ function watch(region = 'CN', extra = {}) {
 function harness(args, body) {
     const requests = [], cache = new Map();
     const context = {
+        require,
         $arguments: args,
         ProxyUtils: { produce: nodes => nodes.map(node => ({ ...node })) },
         scriptResourceCache: { get: k => cache.get(k), set: (k, v) => cache.set(k, v) },

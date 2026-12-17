@@ -4,13 +4,16 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const source = fs.readFileSync(`${__dirname}/parser.js`, 'utf8');
 
-function harness(args = {}, getResponse = () => ({ status: 200, body: '' })) {
-    const requests = [], starts = [], logs = [], store = new Map();
+function harness(args = {}, getResponse = () => ({ status: 200, body: '' }), shared = {}) {
+    const requests = [], starts = [], logs = [], store = shared.store ?? new Map();
+    let now = Date.now();
     let stops = 0;
     const context = {
+        require,
+        Date: class extends Date { static now() { return now; } },
         $arguments: { f: '{region*}', options: { exit: { source: 'youtube' } }, ...args },
         ProxyUtils: { produce: nodes => nodes.map(node => ({ ...node })) },
-        scriptResourceCache: { get: key => store.get(key), set: (key, value) => store.set(key, value) },
+        scriptResourceCache: shared.cache ?? { get: key => store.get(key), set: (key, value) => store.set(key, value) },
         $substore: {
             info: message => logs.push(message), error: message => logs.push(message), wait: async () => {},
             http: {
@@ -26,7 +29,7 @@ function harness(args = {}, getResponse = () => ({ status: 200, body: '' })) {
         },
     };
     vm.createContext(context); vm.runInContext(source, context);
-    return { context, requests, starts, logs, store, get stops() { return stops; } };
+    return { context, requests, starts, logs, store, advance: ms => { now += ms; }, get stops() { return stops; } };
 }
 const nodes = () => ['JP Home', 'JP Office', 'HK Home'].map((name, i) => ({ name, type: 'ss', server: 'example.com', port: 443 + i }));
 
@@ -112,7 +115,7 @@ test('explicitly disabled; include/exclude apply to original names independently
     assert.equal(h.requests.length, 1); assert.equal(h.stops, 1);
     assert.ok(h.requests.every(r => r.proxy === 'http://127.0.0.1:10000' && r.retries === 0));
     assert.ok(h.requests.every(r => !Object.keys(r.headers).some(key => key.toLowerCase() === 'cookie')));
-    assert.ok([...h.store.keys()].some(key => key.startsWith('parser:google-check:v4:youtube:')));
+    assert.ok([...h.store.keys()].some(key => /^parser:google-check:v5:youtube:[a-f0-9]{64}$/.test(key)));
     assert.equal(result[0]._googleCheck.youtube.region, 'CN');
     assert.equal(result[0].region_code, 'JP'); assert.equal(result[0]._failed, undefined);
     assert.equal(result[1]._googleCheck, undefined); assert.equal(result[2]._googleCheck, undefined);
@@ -287,4 +290,85 @@ test('shared checks respect scope and deduplicate nested option key order', asyn
     h.context.$arguments.cache = false;
     await h.context.operator(structuredClone(aliases));
     assert.equal(h.requests.length, 2);
+});
+
+test('renamed connections reuse the result without logging or caching credentials', async () => {
+    const h = harness({ debug_node: 'JP' }, () => ({ status: 200, body: 'www.google.cn' }));
+    const password = 'synthetic-secret-for-test';
+    const input = { ...nodes()[0], password, 'plugin-opts': { host: 'test', mode: 'ws' } };
+    await h.context.operator([structuredClone(input)]);
+    const alias = { ...input, name: 'JP Alias', 'plugin-opts': { mode: 'ws', host: 'test' } };
+    const result = await h.context.operator([alias]);
+    assert.equal(h.requests.length, 1);
+    assert.equal(h.starts.length, 1);
+    assert.equal(result[0]._googleCheck.cached, true);
+    assert.ok(h.logs.some(log => log.includes('DEBUG_NODE')));
+    assert.ok(h.logs.every(log => !log.includes(password)));
+    assert.ok(!JSON.stringify([...h.store]).includes(password));
+});
+
+test('unknown refresh keeps a confirmed marker for a bounded grace period without extending it', async () => {
+    const ttl = 6 * 60 * 60 * 1000;
+    let response = { status: 200, body: 'www.google.cn' };
+    const h = harness({}, () => response);
+    const check = async () => (await h.context.operator([nodes()[0]]))[0];
+    const known = await check();
+    h.advance(ttl + 1);
+    response = { status: 503, body: '' };
+    const failed = await check();
+    assert.equal(failed._googleCheck.youtube.status, 'unknown');
+    assert.equal(failed._googleCheck.lastKnown.checkedAt, known._googleCheck.checkedAt);
+    assert.ok(failed.name.includes('*'));
+    h.advance(29 * 60 * 1000);
+    assert.ok((await check()).name.includes('*'));
+    h.advance(60 * 1000);
+    assert.equal((await check()).name.includes('*'), false);
+    assert.equal(h.requests.length, 3, 'last unknown still fresh, but grace has expired');
+});
+
+test('a definite non-CN result clears the mark immediately, even during grace', async () => {
+    let response = { status: 200, body: 'www.google.cn' };
+    const h = harness({}, () => response);
+    const check = async () => (await h.context.operator([nodes()[0]]))[0];
+    assert.ok((await check()).name.includes('*'));
+    h.advance(6 * 60 * 60 * 1000 + 1);
+    response = { status: 200, body: 'ad-free "INNERTUBE_CONTEXT_GL":"JP"' };
+    const result = await check();
+    assert.equal(result._googleCheck.youtube.status, 'available');
+    assert.equal(result.name.includes('*'), false);
+});
+
+test('overlapping operators in separate script evaluations share only matching exit requests', async () => {
+    const store = new Map(), cache = { get: k => store.get(k), set: (k, v) => store.set(k, v) };
+    const response = async () => {
+        await new Promise(resolve => setImmediate(resolve));
+        return { status: 200, body: 'www.google.cn' };
+    };
+    const a = harness({}, response, { store, cache });
+    const b = harness({ exit_is_cn_check: 'JP' }, response, { store, cache });
+    const [first, second] = await Promise.all([
+        a.context.operator([nodes()[0]]),
+        b.context.operator([{ ...nodes()[0], name: 'JP Alias' }, nodes()[2]]),
+    ]);
+    assert.equal(a.starts.length, 1);
+    assert.equal(b.starts.length, 0);
+    assert.equal(a.requests.length + b.requests.length, 1);
+    assert.ok([first[0], second[0]].every(node => node.name.includes('*')));
+    assert.equal(second[1]._googleCheck, undefined);
+    assert.equal(Object.values(cache).length, 2);
+    assert.equal(cache[Symbol.for('openwrt-network-stack.parser.google-check.v5')].size, 0);
+});
+
+test('shared META startup failure settles both operators and is retried after its TTL', async () => {
+    const store = new Map(), cache = { get: k => store.get(k), set: (k, v) => store.set(k, v) };
+    const response = () => ({ status: 200, body: 'www.google.cn' });
+    const a = harness({}, response, { store, cache });
+    const b = harness({}, response, { store, cache });
+    a.context.$substore.http.post = async () => { throw new Error('META not available'); };
+    const [first, second] = await Promise.all([a.context.operator([nodes()[0]]), b.context.operator([nodes()[0]])]);
+    assert.ok([first[0], second[0]].every(node => node._googleCheck.youtube.reason === 'meta_failed'));
+    assert.equal(b.starts.length, 0);
+    b.advance(61000);
+    assert.ok((await b.context.operator([nodes()[0]]))[0].name.includes('*'));
+    assert.equal(b.starts.length, 1);
 });

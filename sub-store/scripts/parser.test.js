@@ -356,6 +356,7 @@ async function testIpinfoServerFallbackAfterMetaFails() {
       debug: false,
       e: '{IPINFO_API_TOKEN:test-token}',
     },
+    require,
     scriptResourceCache: cache,
     $substore: {
       http: {
