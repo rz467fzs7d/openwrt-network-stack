@@ -30,7 +30,7 @@
  * - probe_retry_delay 请求重试间隔(ms) 默认: 1000
  * - probe_timeout 单节点预估耗时(ms)，同时用作单次请求超时 默认: 3000
  * - probe_lookup api（默认）或 mmdb；mmdb 模式通过节点获取出口 IP 后本地查询国家和 ASN 组织
- * - detect              可选 udp,http,exit,gpt,entrance,ipv6,speed；check 为兼容别名
+ * - detect              可选 udp,http,exit,gpt,entrance,ipv6,speed,youtube_ads；check 为兼容别名
  * - options             JSON 对象，分别配置 exit、udp、http 的检测范围和选项
  * - exit_is_cn_check     兼容旧参数：默认亚洲地区；自定义原始节点名正则，空=关闭，.*=全量
  * - exit_is_cn_check_exclude 排除原始节点名正则，优先于 exit_is_cn_check
@@ -183,6 +183,42 @@ function parseGoogleTerms(body) {
     return { status: /^china$/i.test(region) ? 'cn' : 'available', region, reason: 'country_version' };
 }
 
+function parseYoutubeAdsWatch(body, videoId, candidateRegions) {
+    const unknown = reason => ({ status: 'unknown', region: '', reason });
+    if (typeof body !== 'string' || !body || body.length > 4 * 1024 * 1024) return unknown('invalid_page');
+    const start = /(?:^|[;\s>])(?:var\s+)?ytInitialPlayerResponse\s*=\s*(?=\{)/.exec(body);
+    if (!start) return unknown('player_missing');
+    const offset = start.index + start[0].length;
+    let depth = 0, quoted = false, escape = false, player;
+    // Scan the JSON boundary without treating braces in strings as nesting.
+    for (let i = offset; i < body.length; i++) {
+        const ch = body[i];
+        if (quoted) {
+            if (escape) escape = false;
+            else if (ch === '\\') escape = true;
+            else if (ch === '"') quoted = false;
+        } else if (ch === '"') quoted = true;
+        else if (ch === '{') depth++;
+        else if (ch === '}' && --depth === 0) {
+            try { player = JSON.parse(body.slice(offset, i + 1)); }
+            catch (_) { return unknown('invalid_player'); }
+            break;
+        }
+    }
+    if (player?.videoDetails?.videoId !== videoId || player?.playabilityStatus?.status !== 'OK') return unknown('video_not_playable');
+    const regions = new Set(Array.from(body.matchAll(/"INNERTUBE_CONTEXT_GL"\s*:\s*"([A-Z]{2})"/gi), m => m[1].toUpperCase()));
+    const region = regions.size === 1 ? regions.values().next().value : '';
+    const fields = ['adPlacements', 'adSlots', 'playerAds'];
+    if (fields.some(key => Array.isArray(player[key]) && player[key].length > 0)) {
+        return { status: 'ad_signal', region, reason: 'player_ad_payload' };
+    }
+    if (fields.some(key => Object.hasOwn(player, key) && !Array.isArray(player[key]))) return unknown('unexpected_ad_payload');
+    if (!region) return unknown(regions.size > 1 ? 'region_conflict' : 'region_missing');
+    return candidateRegions.has(region)
+        ? { status: 'candidate', region, reason: 'configured_region' }
+        : { status: 'not_candidate', region, reason: 'other_region' };
+}
+
 function parseGptResponse(status, body, client = 'ios') {
     if (client === 'web') {
         const html = typeof body === 'string' ? body : '';
@@ -272,20 +308,20 @@ async function operator(proxies = [], targetPlatform, context) {
         try { checkOptions = JSON.parse(checkOptions); } catch (_) { throw new Error('Invalid options JSON'); }
     }
     if (!checkOptions || typeof checkOptions !== 'object' || Array.isArray(checkOptions)) throw new Error('Invalid options');
-    const allowedOptions = { exit: ['source', 'scope', 'exclude', 'timeout', 'concurrency', 'cache_ttl'], udp: ['scope', 'exclude', 'timeout', 'ntp'], http: ['scope', 'exclude', 'timeout', 'samples', 'url', 'status', 'max_latency', 'max_failure_rate'], gpt: ['scope', 'exclude', 'timeout', 'client'], entrance: ['scope', 'exclude', 'timeout'], ipv6: ['scope', 'exclude', 'timeout'], speed: ['scope', 'exclude', 'timeout', 'bytes'] };
+    const allowedOptions = { exit: ['source', 'scope', 'exclude', 'timeout', 'concurrency', 'cache_ttl'], udp: ['scope', 'exclude', 'timeout', 'ntp'], http: ['scope', 'exclude', 'timeout', 'samples', 'url', 'status', 'max_latency', 'max_failure_rate'], gpt: ['scope', 'exclude', 'timeout', 'client'], entrance: ['scope', 'exclude', 'timeout'], ipv6: ['scope', 'exclude', 'timeout'], speed: ['scope', 'exclude', 'timeout', 'bytes'], youtube_ads: ['scope', 'exclude', 'timeout', 'video_id', 'candidate_regions'] };
     for (const [service, options] of Object.entries(checkOptions)) {
         if (!allowedOptions[service] || !options || typeof options !== 'object' || Array.isArray(options)) throw new Error(`Invalid options: ${service}`);
         for (const key of Object.keys(options)) if (!allowedOptions[service].includes(key)) throw new Error(`Invalid options: ${service}.${key}`);
     }
     const exitOptions = checkOptions.exit || {}, udpOptions = checkOptions.udp || {}, httpOptions = checkOptions.http || {};
     const gptOptions = checkOptions.gpt || {}, entranceOptions = checkOptions.entrance || {};
-    const ipv6Options = checkOptions.ipv6 || {}, speedOptions = checkOptions.speed || {};
+    const ipv6Options = checkOptions.ipv6 || {}, speedOptions = checkOptions.speed || {}, youtubeAdsOptions = checkOptions.youtube_ads || {};
     const exitSource = String(exitOptions.source ?? 'terms').toLowerCase();
     if (!['terms', 'youtube'].includes(exitSource)) throw new Error(`Invalid options.exit.source: ${exitSource}`);
     const explicitChecks = $arguments.detect != null || $arguments.check != null;
     const rawChecks = $arguments.detect ?? $arguments.check;
     const checks = new Set((Array.isArray(rawChecks) ? rawChecks : String(rawChecks ?? '').split(',')).map(v => String(v).trim().toLowerCase()).filter(Boolean));
-    for (const check of checks) if (!['exit', 'udp', 'http', 'gpt', 'entrance', 'ipv6', 'speed'].includes(check)) throw new Error(`Invalid ${$arguments.detect != null ? 'detect' : 'check'}: ${check}`);
+    for (const check of checks) if (!['exit', 'udp', 'http', 'gpt', 'entrance', 'ipv6', 'speed', 'youtube_ads'].includes(check)) throw new Error(`Invalid ${$arguments.detect != null ? 'detect' : 'check'}: ${check}`);
     const cnCheckEnabled = String(getArg('format') ?? '').includes('{region*}') || checks.has('exit');
     const exitScope = exitOptions.scope ?? $arguments.exit_is_cn_check;
     const cnScope = !cnCheckEnabled ? null : exitScope == null
@@ -299,8 +335,14 @@ async function operator(proxies = [], targetPlatform, context) {
     const capabilityHttp = explicitChecks ? checks.has('http') : toBoolean($arguments.check_http, false);
     const capabilityGpt = checks.has('gpt');
     const capabilityIpv6 = checks.has('ipv6'), capabilitySpeed = checks.has('speed');
+    const capabilityYoutubeAds = checks.has('youtube_ads');
+    const youtubeAdsVideoId = String(youtubeAdsOptions.video_id ?? '');
+    const youtubeAdsRegionList = capabilityYoutubeAds ? (youtubeAdsOptions.candidate_regions ?? ['CN']) : [];
+    if (capabilityYoutubeAds && !/^[A-Za-z0-9_-]{11}$/.test(youtubeAdsVideoId)) throw new Error('Invalid options.youtube_ads.video_id');
+    if (!Array.isArray(youtubeAdsRegionList) || youtubeAdsRegionList.some(code => typeof code !== 'string' || !/^[A-Z]{2}$/.test(code))) throw new Error('Invalid options.youtube_ads.candidate_regions');
+    const youtubeAdsRegions = new Set(youtubeAdsRegionList);
     const entranceEnabled = checks.has('entrance');
-    const capabilityEnabled = capabilityUdp || capabilityHttp || capabilityGpt || capabilityIpv6 || capabilitySpeed;
+    const capabilityEnabled = capabilityUdp || capabilityHttp || capabilityGpt || capabilityIpv6 || capabilitySpeed || capabilityYoutubeAds;
     const udpScope = capabilityUdp ? compileCheckScope(udpOptions.scope ?? $arguments.check_scope ?? '.*', udpOptions.scope != null ? 'options.udp.scope' : 'check_scope') : null;
     const httpScope = capabilityHttp ? compileCheckScope(httpOptions.scope ?? $arguments.check_scope ?? '.*', httpOptions.scope != null ? 'options.http.scope' : 'check_scope') : null;
     const udpExclude = capabilityUdp ? compileCheckScope(udpOptions.exclude ?? $arguments.check_exclude, 'options.udp.exclude') : null;
@@ -311,6 +353,9 @@ async function operator(proxies = [], targetPlatform, context) {
     const ipv6Exclude = capabilityIpv6 ? compileCheckScope(ipv6Options.exclude, 'options.ipv6.exclude') : null;
     const speedScope = capabilitySpeed ? compileCheckScope(speedOptions.scope ?? '.*', 'options.speed.scope') : null;
     const speedExclude = capabilitySpeed ? compileCheckScope(speedOptions.exclude, 'options.speed.exclude') : null;
+    const youtubeAdsScope = capabilityYoutubeAds ? compileCheckScope(youtubeAdsOptions.scope ?? '.*', 'options.youtube_ads.scope') : null;
+    const youtubeAdsExclude = capabilityYoutubeAds ? compileCheckScope(youtubeAdsOptions.exclude, 'options.youtube_ads.exclude') : null;
+    const youtubeAdsTimeout = parsePositiveNumber(youtubeAdsOptions.timeout, 5000);
     const ipv6Timeout = parsePositiveNumber(ipv6Options.timeout, 5000), speedTimeout = parsePositiveNumber(speedOptions.timeout, 15000);
     const speedBytes = Math.min(10 * 1024 * 1024, parsePositiveInt(speedOptions.bytes, 1024 * 1024));
     const entranceScope = entranceEnabled ? compileCheckScope(entranceOptions.scope ?? '.*', 'options.entrance.scope') : null;
@@ -536,18 +581,21 @@ async function operator(proxies = [], targetPlatform, context) {
         }
     }
 
-    if (capabilityEnabled && (udpScope || httpScope || gptScope || ipv6Scope || speedScope)) {
+    if (capabilityEnabled && (udpScope || httpScope || gptScope || ipv6Scope || speedScope || youtubeAdsScope)) {
         const needed = new Map();
         const selected = internalProxies.filter(p => {
             const name = p.name || '';
             const flags = { udp: !!udpScope?.test(name) && !udpExclude?.test(name), http: !!httpScope?.test(name) && !httpExclude?.test(name), gpt: !!gptScope?.test(name) && !gptExclude?.test(name), ipv6: !!ipv6Scope?.test(name) && !ipv6Exclude?.test(name), speed: !!speedScope?.test(name) && !speedExclude?.test(name) };
+            if (youtubeAdsScope?.test(name) && !youtubeAdsExclude?.test(name)) flags.youtube_ads = true;
             needed.set(p, flags);
-            return flags.udp || flags.http || flags.gpt || flags.ipv6 || flags.speed;
+            return Object.values(flags).some(Boolean);
         });
         const pending = [];
         const keys = new Map();
         for (const proxy of selected) {
-            const settings = JSON.stringify({ ...needed.get(proxy), capabilitySamples, capabilityNtp, capabilityUrl, capabilityStatus, udpTimeout, httpTimeout, gptTimeout, gptClient, ipv6Timeout, speedTimeout, speedBytes });
+            const flags = needed.get(proxy);
+            const youtubeAds = flags.youtube_ads ? { youtubeAdsVideoId, youtubeAdsTimeout, regions: [...youtubeAdsRegions].sort() } : {};
+            const settings = JSON.stringify({ ...flags, ...youtubeAds, capabilitySamples, capabilityNtp, capabilityUrl, capabilityStatus, udpTimeout, httpTimeout, gptTimeout, gptClient, ipv6Timeout, speedTimeout, speedBytes });
             const key = `parser:capability:v1:${settings}:${getProbeCacheId(proxy)}`;
             keys.set(proxy, key);
             const saved = cacheEnabled && cache ? cache.get(key) : null;
@@ -561,7 +609,7 @@ async function operator(proxies = [], targetPlatform, context) {
         if (pending.length) {
             try {
                 await probeAll(pending, proxies, null, capabilityWorker,
-                    (capabilityUdp ? udpTimeout : 0) + (capabilityHttp ? httpTimeout * capabilitySamples : 0) + (capabilityGpt ? gptTimeout : 0) + (capabilityIpv6 ? ipv6Timeout : 0) + (capabilitySpeed ? speedTimeout : 0), capabilitySpeed ? 1 : capabilityConcurrency);
+                    (capabilityUdp ? udpTimeout : 0) + (capabilityHttp ? httpTimeout * capabilitySamples : 0) + (capabilityGpt ? gptTimeout : 0) + (capabilityIpv6 ? ipv6Timeout : 0) + (capabilitySpeed ? speedTimeout : 0) + (capabilityYoutubeAds ? youtubeAdsTimeout : 0), capabilitySpeed ? 1 : capabilityConcurrency);
             } catch (error) {
                 $.error(`[PARSER][CAPABILITY] META failed: ${error.message || error}`);
                 for (const proxy of pending) {
@@ -572,6 +620,7 @@ async function operator(proxies = [], targetPlatform, context) {
                         if (needed.get(proxy).gpt) result.gpt = { status: 'unknown', reason: 'meta_failed' };
                         if (needed.get(proxy).ipv6) result.ipv6 = { status: 'unknown', reason: 'meta_failed' };
                         if (needed.get(proxy).speed) result.speed = { status: 'unknown', reason: 'meta_failed' };
+                        if (needed.get(proxy).youtube_ads) result.youtube_ads = { status: 'unknown', reason: 'meta_failed' };
                         proxies[proxy._proxies_index]._capabilityCheck = result;
                         if (cacheEnabled && cache) cache.set(keys.get(proxy), result);
                     }
@@ -638,6 +687,20 @@ async function operator(proxies = [], targetPlatform, context) {
                     const elapsedMs = Math.max(1, Date.now() - started);
                     result.speed = { status: 'ok', bytes, elapsedMs, mbps: Math.round(bytes * 8 / elapsedMs / 1000 * 100) / 100 };
                 } catch (error) { result.speed = { status: 'unknown', reason: error.message || 'request_failed' }; result.incomplete = true; }
+            }
+            if (needed.get(proxy).youtube_ads) {
+                const unknown = reason => ({ status: 'unknown', region: '', reason });
+                try {
+                    if (!Number.isInteger(Number(port)) || Number(port) < 1 || Number(port) > 65535) throw new Error('invalid_meta_port');
+                    const response = await httpRequest({ method: 'get', url: `https://www.youtube.com/watch?v=${youtubeAdsVideoId}`,
+                        headers: { 'User-Agent': GOOGLE_CHECK_UA, 'accept-language': 'en-US,en;q=0.9' },
+                        proxy: `http://${meta_host}:${port}`, timeout: youtubeAdsTimeout, retries: 0 });
+                    const status = Number(response.status ?? response.statusCode);
+                    result.youtube_ads = status === 200 ? parseYoutubeAdsWatch(response.body, youtubeAdsVideoId, youtubeAdsRegions) : unknown(`http_${status || 'unknown'}`);
+                } catch (_) { result.youtube_ads = unknown('request_failed'); }
+                if (result.youtube_ads.status === 'unknown') result.incomplete = true;
+                const ads = result.youtube_ads;
+                $.info(`[PARSER][YOUTUBE_ADS][${proxy.name}] status=${ads.status} region=${ads.region || '-'} reason=${ads.reason}`);
             }
             result.checkedAt = Date.now();
             all[proxy._proxies_index]._capabilityCheck = result;
@@ -1228,6 +1291,8 @@ function resolvePlaceholder(proxy, placeholder, conn) {
     if (placeholder === 'latency') return String(geo.latency !== undefined && geo.latency !== null ? geo.latency : 0);
     if (placeholder === 'youtube_region') return proxy._googleCheck?.youtube?.region || '';
     if (placeholder === 'youtube_status') return proxy._googleCheck?.youtube?.status || '';
+    if (placeholder === 'youtube_ads_status') return proxy._capabilityCheck?.youtube_ads?.status || '';
+    if (placeholder === 'youtube_ads_region') return proxy._capabilityCheck?.youtube_ads?.region || '';
     if (placeholder === 'terms_region') return proxy._googleCheck?.terms?.region || '';
     if (placeholder === 'udp_status') return proxy._capabilityCheck?.udp?.status || '';
     if (placeholder === 'http_status') return proxy._capabilityCheck?.http?.status || '';

@@ -58,7 +58,7 @@ https://fastly.jsdelivr.net/gh/rz467fzs7d/openwrt-network-stack@db19ed6/sub-stor
 
 ### 可选能力检测
 
-UDP、HTTP、GPT、入口、出口、IPv6 和测速默认关闭；使用 `detect=udp,http,exit,gpt,entrance,ipv6,speed` 按需启用。模板含 `{region*}` 时仍会自动触发出口检测。默认不会删除节点或设置 `_failed`。
+UDP、HTTP、GPT、入口、出口、IPv6、测速和 YouTube 广告信号检测默认关闭；使用 `detect=udp,http,exit,gpt,entrance,ipv6,speed,youtube_ads` 按需启用。模板含 `{region*}` 时仍会自动触发出口检测。默认不会删除节点或设置 `_failed`。
 
 `options` 是 JSON 对象，按检测类型设置原始节点名的正则范围及选项，例如：
 
@@ -96,6 +96,19 @@ HTTP 成功样本的平均耗时记录在 `_capabilityCheck.http.averageLatencyM
 结果在 `_capabilityCheck.udp` 与 `_capabilityCheck.http`：UDP 为 `ok` / `unknown`；HTTP 包含状态、成功数、失败数、采样次数及 `failureRate`。该百分比是对指定 URL 的**请求失败率**，不是网络层丢包率。`{udp_status}`、`{http_status}`、`{http_failure_rate}` 可选用于命名；未检测时为空。flat 派生的新地址不继承结果。
 
 例如：`check_udp=true&check_http=true&check_scope=HK&check_samples=3`。结果依赖测试时间、目标及路径；UDP 失败不能证明所有 UDP 不可用。HTTP META UDP 接口参考 [上游脚本](https://github.com/xream/scripts/blob/main/surge/modules/sub-store-scripts/check/http_meta_udp.js)，NTP 参数独立读取 `check_ntp`。
+
+### YouTube 广告信号检测（可选）
+
+设置 `detect=youtube_ads` 和 `options.youtube_ads.video_id`（11 位公开视频 ID），从每个匹配节点请求一次未登录的 YouTube 观看页。不下载视频，也不会播放、跳过或点击广告。建议选已在普通出口上验证会投放广告的公开视频，并用 `scope` / `exclude` 限制探测范围。可设 `timeout`（毫秒）和 `candidate_regions`（默认 `["CN"]`）。其他候选地区由使用者按 [YouTube 投放市场](https://support.google.com/youtube/answer/1342206)维护；不使用 Premium 可用性或节点名称推断。
+
+- `ad_signal`：该视频的播放器响应带有非空广告字段。有广告信号，不代表已播放广告。
+- `candidate`：视频返回可播放状态，YouTube 地区命中配置，未发现上述广告信号。不是无广告实测结果。
+- `not_candidate`：可播放，但地区不在配置范围内。不能据此断言有广告。
+- `unknown`：地区缺失或冲突、无法解析播放器、视频不可播放或请求失败。
+
+结果为 `_capabilityCheck.youtube_ads`，可用 `{youtube_ads_status}` 和 `{youtube_ads_region}` 显式输出。沿用能力检测的缓存与并发设置，不改 `{region*}`、不自动改名或删节点。网页信号不能替代同一客户端的有广告出口对照实播。
+
+对照参考：[RegionRestrictionCheck](https://github.com/lmc999/RegionRestrictionCheck/blob/main/check.sh) 检测 Premium 和地区；[QuietTube](https://github.com/K-Laboratory/QuietTube) 观察播放器广告字段；[YouTube Ad Reloader](https://github.com/antonpictures/youtube-punisher/blob/main/content.js) 观察实际播放器状态。此检测不移植广告拦截或跳过代码。
 
 ### Google / YouTube 送中检测（可选）
 
