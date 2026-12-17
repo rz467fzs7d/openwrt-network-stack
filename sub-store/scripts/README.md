@@ -193,6 +193,7 @@ f={prefix:ENET}{region*}{i:2d}{tag:Home=家宽|home}
 | `{tag:XXX}` | 动态检测，名称含 XXX 时输出 XXX |
 | `{tag:输出=关键词1\|关键词2}` | 自定义匹配规则，命中后输出指定内容 |
 | `{index:2d}` / `{i:2d}` | 地区内序号，补零格式化 |
+| `{multiplier}` | 保留原始节点名明确标出的流量倍率，例如 `2x`、`1.5×`、`2 倍`；只输出大于 1 的倍率 |
 | `{latency}` | 探测延迟 |
 | `{original}` | 原始名称 |
 
@@ -203,7 +204,10 @@ f={region}{i:2d}{tag}&c=-   →  HK-01-IPLC, SG-02-UDPN
 f={region_flag} {region}&c=  →  🇭🇰HK, 🇯🇵JP
 f={region}-{i:02d}&c=-        →  HK-01, JP-02
 f={region}{i:2d}{tag:Home=家宽|home}&c=-  →  JP-01-Home
+f={prefix:ENET}{region*}{i:2d}{tag:Home=家宽|home}{multiplier} → ENET-HK*-01-2x
 ```
+
+倍率为空时不会添加连接符。它只保留供应商在节点名上明确标出的信息，不检测实际计费，也不改变策略组选节点逻辑。
 
 ### 排序示例
 

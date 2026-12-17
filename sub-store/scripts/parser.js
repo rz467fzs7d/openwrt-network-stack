@@ -1213,6 +1213,16 @@ async function operator(proxies = [], targetPlatform, context) {
 // ============================================================
 // Rename 元数据
 // ============================================================
+function trafficMultiplier(name) {
+    const explicit = /(?:^|[^a-z0-9.])(\d+(?:\.\d+)?)\s*(?:x|\u00d7|\u500d)(?![a-z0-9])/gi;
+    let multiplier = 1;
+    for (const match of String(name || '').normalize('NFKC').matchAll(explicit)) {
+        const value = Number(match[1]);
+        if (Number.isFinite(value) && value > multiplier) multiplier = value;
+    }
+    return multiplier > 1 ? multiplier + 'x' : '';
+}
+
 function prepareProxyMetadata(proxy, groupIndex = 0, forceGeoRegion = false) {
     const originalName = proxy.name || '';
     const lowerName = originalName.toLowerCase();
@@ -1285,6 +1295,7 @@ function resolvePlaceholder(proxy, placeholder, conn) {
     const geo = proxy._geo || {};
     const lowerName = (proxy.originalName || '').toLowerCase();
 
+    if (placeholder === 'multiplier') return trafficMultiplier(proxy.originalName);
     if (placeholder === 'countryCode') return geo.countryCode || '';
     if (placeholder === 'country') return geo.country || '';
     if (placeholder === 'isp') return geo.isp || '';

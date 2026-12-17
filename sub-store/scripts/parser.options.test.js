@@ -13,6 +13,29 @@ function harness(args) {
   vm.createContext(c); vm.runInContext(source, c); return { c, calls };
 }
 const input = () => [{name:'HK-01',type:'ss',server:'a.example',port:1},{name:'JP-01',type:'ss',server:'b.example',port:2}];
+test('format preserves explicit traffic multipliers above 1 without adding separators for other nodes', async () => {
+  const h = harness({ f:'{prefix:ENET}{region}{i:2d}{tag:Home=home}{multiplier}' });
+  const cases = [
+    ['HK 01 2x', 'ENET-HK-01-2x'],
+    ['JP Home [1.50X]', 'ENET-JP-01-Home-1.5x'],
+    ['MO(2\u00d7)', 'ENET-MO-01-2x'],
+    ['TW \uff12\uff58', 'ENET-TW-01-2x'],
+    ['US 1x', 'ENET-US-01'],
+    ['SG 0.5x', 'ENET-SG-01'],
+    ['TH A2x x25519 10xnode', 'ENET-TH-01'],
+  ];
+  const r = await h.c.operator(cases.map(([name],i) => ({name,type:'ss',server:'example.com',port:443+i})));
+  for (const [name,expected] of cases) assert.equal(r.find(p => p.originalName===name)?.name, expected);
+  assert.equal(h.calls.length,0);
+});
+
+test('multiplier is opt-in and does not displace the region star', async () => {
+  const node = () => [{name:'HK 01 2x',type:'ss',server:'a.example',port:443}];
+  const h = harness({f:'{region*}{i:2d}{multiplier}'});
+  assert.equal((await h.c.operator(node()))[0].name,'HK*-01-2x');
+  const legacy = harness({f:'{region}{i:2d}'});
+  assert.equal((await legacy.c.operator(node()))[0].name,'HK-01');
+});
 test('exit runs without region* and region* combines with check', async () => {
   const h = harness({ f:'{region}', check:'exit', options:'{"exit":{"scope":"HK"}}' });
   const r = await h.c.operator(input()); assert.equal(r[0]._googleCheck.terms.status, 'cn'); assert.equal(r[1]._googleCheck, undefined);
