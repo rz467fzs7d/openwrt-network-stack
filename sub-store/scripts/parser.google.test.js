@@ -38,6 +38,16 @@ test('YouTube and Google Terms classifications', () => {
     assert.equal(c.parseYoutubePremium('ad-free').region, 'UNKNOWN');
     assert.equal(c.parseYoutubePremium('captcha sorry unsupported_browser').status, 'unknown');
     assert.equal(c.parseYoutubePremium('').status, 'unknown');
+    assert.equal(c.parseYoutubePremium('ad-free "countryCode":"HK"').region, 'HK');
+    assert.equal(c.parseYoutubePremium('ad-free "GL":"MO"').region, 'MO');
+    assert.equal(c.parseYoutubePremium('ad-free <span id="country-code">JP</span>').region, 'JP');
+    assert.equal(c.parseYoutubePremium('"gl":"CN"').status, 'cn');
+    assert.equal(c.parseYoutubePremium('ad-free "INNERTUBE_CONTEXT_GL":"US" www.google.cn').status, 'available');
+    assert.equal(c.parseYoutubePremium('ad-free "INNERTUBE_CONTEXT_GL":"US" www.google.cn Premium is not available in your region').status, 'cn');
+    assert.equal(c.parseYoutubePremium('Premium is not available in your region "GL":"MO"').region, 'MO');
+    assert.equal(c.parseYoutubePremium('', 302, 'https://www.google.cn/').status, 'cn');
+    assert.equal(c.parseYoutubePremium('', 302, 'https://www.google.com/sorry/').status, 'unknown');
+    assert.equal(c.parseYoutubePremium('www.google.cn', 403).status, 'unknown');
     assert.equal(c.parseGoogleTerms('<a data-name="country-version">Country version:</a> China</p>').status, 'cn');
     assert.equal(c.parseGoogleTerms('<a data-name="country-version">Country version:</a> Singapore</p>').region, 'Singapore');
     assert.equal(c.parseGoogleTerms('captcha').status, 'unknown');
@@ -102,7 +112,7 @@ test('explicitly disabled; include/exclude apply to original names independently
     assert.equal(h.requests.length, 1); assert.equal(h.stops, 1);
     assert.ok(h.requests.every(r => r.proxy === 'http://127.0.0.1:10000' && r.retries === 0));
     assert.ok(h.requests.every(r => !Object.keys(r.headers).some(key => key.toLowerCase() === 'cookie')));
-    assert.ok([...h.store.keys()].some(key => key.startsWith('parser:google-check:v3:youtube:')));
+    assert.ok([...h.store.keys()].some(key => key.startsWith('parser:google-check:v4:youtube:')));
     assert.equal(result[0]._googleCheck.youtube.region, 'CN');
     assert.equal(result[0].region_code, 'JP'); assert.equal(result[0]._failed, undefined);
     assert.equal(result[1]._googleCheck, undefined); assert.equal(result[2]._googleCheck, undefined);

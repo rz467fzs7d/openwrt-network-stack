@@ -167,12 +167,30 @@ function compileCheckScope(value, name) {
     catch (_) { throw new Error(`Invalid ${name} regular expression`); }
 }
 
-function parseYoutubePremium(body) {
+function parseYoutubePremium(body, status = 200, location = '') {
+    const cn = reason => ({ status: 'cn', region: 'CN', reason });
+    if ([301, 302, 303, 307, 308].includes(status) &&
+        /^(?:https?:)?\/\/(?:[a-z0-9-]+\.)*google\.cn(?=[:/?#]|$)/i.test(location)) return cn('google_cn_redirect');
+    if (status !== 200) return { status: 'unknown', region: '', reason: `http_${status}` };
     if (!body) return { status: 'unknown', region: '', reason: 'empty_response' };
-    if (body.includes('www.google.cn')) return { status: 'cn', region: 'CN', reason: 'www.google.cn' };
-    if (/Premium is not available in your country/i.test(body)) return { status: 'unavailable', region: '', reason: 'premium_unavailable' };
-    const region = body.match(/"INNERTUBE_CONTEXT_GL"\s*:\s*"([^"]+)"/)?.[1] || 'UNKNOWN';
-    if (/ad-free/i.test(body)) return { status: 'available', region, reason: 'ad-free' };
+
+    const regionPatterns = [
+        /"INNERTUBE_CONTEXT_GL"\s*:\s*"([a-z]{2})"/i,
+        /id=["']country-code["'][^>]*>\s*([a-z]{2})\s*</i,
+        /"GL"\s*:\s*"([a-z]{2})"/i,
+        /"country_?code"\s*:\s*"([a-z]{2})"/i,
+    ];
+    const region = regionPatterns.map(pattern => body.match(pattern)?.[1]).find(Boolean)?.toUpperCase() || '';
+    const supported = /ad-free|spunlimited/i.test(body);
+    const unavailable = /Premium is not available in your (?:country|region)/i.test(body);
+    if (region === 'CN') return cn('youtube_region');
+    if (unavailable || !supported) {
+        if (/\bwww\.google\.cn\b/i.test(body)) return cn('www.google.cn');
+        if (/"gl"\s*:\s*"CN"/i.test(body)) return cn('youtube_gl_cn');
+        if (/\byoutube\.com\/unsupported_browser\b/i.test(body)) return cn('youtube_unsupported_browser');
+    }
+    if (unavailable) return { status: 'unavailable', region, reason: 'premium_unavailable' };
+    if (supported) return { status: 'available', region: region || 'UNKNOWN', reason: 'premium_page' };
     return { status: 'unknown', region: '', reason: 'page_error' };
 }
 
@@ -894,7 +912,8 @@ async function operator(proxies = [], targetPlatform, context) {
     }
 
     function googleCacheKey(proxy) {
-        return `parser:google-check:v3:${exitSource}:${getProbeCacheId(proxy)}`;
+        const version = exitSource === 'youtube' ? 4 : 3;
+        return `parser:google-check:v${version}:${exitSource}:${getProbeCacheId(proxy)}`;
     }
 
     function connectionId(proxy) {
@@ -934,6 +953,9 @@ async function operator(proxies = [], targetPlatform, context) {
                 const res = await httpRequest({ method: 'get', url, headers,
                     proxy: `http://${meta_host}:${port}`, timeout: cnTimeout, retries: 0 });
                 const status = Number(res.status ?? res.statusCode);
+                if (parse === parseYoutubePremium) {
+                    return parse(typeof res.body === 'string' ? res.body : '', status, res.headers?.location ?? res.headers?.Location);
+                }
                 if (status !== 200) return { status: 'unknown', region: '', reason: `http_${status}` };
                 return parse(typeof res.body === 'string' ? res.body : '');
             } catch (error) {
@@ -941,7 +963,7 @@ async function operator(proxies = [], targetPlatform, context) {
             }
         }
         const result = { ...proxies[proxy._proxies_index]._googleCheck, cached: false };
-        const url = exitSource === 'youtube' ? 'https://www.youtube.com/premium' : 'https://policies.google.com/terms?hl=en-US';
+        const url = exitSource === 'youtube' ? 'https://www.youtube.com/premium?hl=en' : 'https://policies.google.com/terms?hl=en-US';
         result[exitSource] = await request(url, exitSource === 'youtube' ? parseYoutubePremium : parseGoogleTerms);
         result[`${exitSource}CheckedAt`] = Date.now();
         result.checkedAt = Date.now();
